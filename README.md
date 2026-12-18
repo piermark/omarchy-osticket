@@ -76,6 +76,10 @@ OSTICKET_COUNTER=""
   Programs, web pages and documents with macros are saved, not opened.
 - Pictures linked from other sites are not loaded.
 - `<text>` is sent as `< text>`: osTicket would otherwise delete it.
+- A picture pasted from the clipboard is read in pieces and dropped as soon as it
+  passes the 64 MB attachment limit, so a huge image cannot fill memory.
+- Each request gives up after 60 seconds in total, attachments and PDFs after 180
+  seconds, even if the server keeps sending data very slowly.
 
 ## Update and remove
 

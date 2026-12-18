@@ -74,6 +74,10 @@ OSTICKET_COUNTER=""
   predefinito. Programmi, pagine web e documenti con macro vengono solo salvati.
 - Le immagini collegate da altri siti non vengono caricate.
 - `<testo>` viene inviato come `< testo>`: osTicket altrimenti lo cancellerebbe.
+- Un'immagine incollata dagli appunti viene letta a pezzi e scartata appena supera
+  il limite di 64 MB degli allegati, così un'immagine enorme non riempie la memoria.
+- Ogni richiesta si interrompe dopo 60 secondi in tutto, allegati e PDF dopo 180
+  secondi, anche se il server continua a mandare dati molto lentamente.
 
 ## Aggiornare e rimuovere
 
