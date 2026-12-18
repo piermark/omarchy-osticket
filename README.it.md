@@ -66,8 +66,32 @@ OSTICKET_COUNTER=""
 - L'API di osTicket sa solo creare ticket, quindi il plugin accede come un browser
   e legge le pagine degli operatori. Non serve cambiare nulla sul server. È provato
   con osTicket **1.18.1**; altre versioni possono richiedere modifiche.
-- Password e codice non vengono mai salvati. Il cookie di sessione resta in
-  `$XDG_RUNTIME_DIR`, leggibile solo da te, come gli allegati che apri.
+- Il codice non viene mai salvato, e la password non viene salvata a meno che tu
+  non spunti **Ricorda utente e password** quando accedi.
+- Il cookie di sessione resta in ~~/.local/state/omarchy/osticket-bar-session~~,
+  leggibile solo da te, così un riavvio della barra o del computer non chiede di
+  nuovo l'accesso finché osTicket accetta la sessione. Quando osTicket la chiude,
+  accedi di nuovo. Gli allegati che apri restano in `$XDG_RUNTIME_DIR`.
+- Se una richiesta aspetta più di 4 minuti che finisca un'altra richiesta a
+  osTicket, si ferma con un messaggio invece di aspettare per sempre. Un programma
+  di supporto che non termina mai viene fermato dopo 8 minuti.
+
+## Accesso ricordato
+
+Spunta **Ricorda utente e password** nella schermata di accesso per salvarli.
+Vanno nel portachiavi di sistema tramite ~~secret-tool~~ (pacchetto ~~libsecret~~). Se
+nessun portachiavi risponde, vanno in
+~~/.config/omarchy/osticket-bar-credentials~~, leggibile solo da te (~~0600~~), e il
+pannello te lo dice.
+
+Quando la sessione salvata non c'è più, il plugin accede con utente e password
+salvati. Se osTicket chiede il codice del secondo fattore, continua a chiedertelo:
+il codice non viene mai salvato e il secondo fattore non viene mai saltato. Se
+osTicket rifiuta la password salvata, l'accesso salvato viene cancellato.
+
+**Esci** chiude la sessione e non rientra con l'accesso salvato finché non accedi
+tu. **Dimentica l'accesso salvato**, nella schermata di accesso e nella riga in
+alto del pannello, cancella utente, password e sessione salvati.
 - Il contatore si aggiorna ogni 5 minuti e così **tiene viva la sessione**. Per
   chiuderla usa il pulsante Esci.
 - I documenti si aprono in sola lettura con LibreOffice, qualunque sia il programma

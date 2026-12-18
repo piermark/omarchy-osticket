@@ -21,6 +21,9 @@ BarWidget {
 
   // Shared by the widgets of all screens, written by the helper.
   property var shared: ({})
+  property bool resumed: false
+  property bool remember: false
+  property bool savedLogin: false
   readonly property bool loggedIn: shared.loggedIn === true
   readonly property var queues: shared.queues || []
   readonly property string counterQueue: {
@@ -111,12 +114,20 @@ BarWidget {
     property string payload: ""
     command: ["python3", "-I", root.scriptPath]
     stdinEnabled: true
+    property bool stopped: false
+    // Watchdog: a helper that never exits is stopped, so later requests are not stuck behind it.
+    property Timer watchdog: Timer {
+      interval: 480000
+      onTriggered: if (helper.running) { helper.stopped = true; helper.running = false }
+    }
     // Over stdin: a password in the arguments would be readable by others.
     function send(order, callback) {
       if (running) return false
       payload = JSON.stringify(order) + "\n"
       done = callback
+      stopped = false
       stdinEnabled = true
+      watchdog.restart()
       running = true
       return true
     }
@@ -128,7 +139,9 @@ BarWidget {
     function finish() {
       grace.stop()
       var callback = done, reply
+      watchdog.stop()
       try { reply = JSON.parse(raw) } catch (e) { reply = { ok: false, error: "page", detail: "invalid helper response" } }
+      if (stopped) reply = { ok: false, error: "stopped" }
       done = null
       raw = ""
       complete = false
@@ -173,7 +186,7 @@ BarWidget {
   }
 
   function errorText(reply, cmd) {
-    var known = ["config", "network", "refused", "locked", "uncertain", "address", "file", "clipboard", "date"].indexOf(reply.error) >= 0 ? reply.error : "page"
+    var known = ["config", "network", "timeout", "busy", "stopped", "refused", "locked", "uncertain", "address", "file", "clipboard", "date"].indexOf(reply.error) >= 0 ? reply.error : "page"
     if (known === "refused" && (cmd === "login" || cmd === "code")) known = "refused." + cmd
     return strings.t("error." + known).replace("%1", function() { return reply.detail || "" }).trim()
   }
@@ -196,7 +209,11 @@ BarWidget {
     var password = passwordField.text
     passwordField.text = ""
     say("")
-    ask({ cmd: "login", user: userField.text.trim(), password: password }, function(reply) { root.entered(reply.code) })
+    ask({ cmd: "login", user: userField.text.trim(), password: password, remember: root.remember }, function(reply) {
+      root.savedLogin = reply.saved === "keyring" || reply.saved === "file"
+      root.entered(reply.code)
+      if (reply.saved === "file") root.say(strings.t("remember.file"), false)
+    })
   }
 
   function sendCode() {
@@ -213,6 +230,14 @@ BarWidget {
     if (view !== "code") loadList()
     if (view === "ticket") loadTicket(ticket.id)
     focusView()
+  }
+
+  function forgetSaved() {
+    ask({ cmd: "forget" }, function() {
+      root.savedLogin = false
+      root.remember = false
+      root.logOut()
+    })
   }
 
   function logOut() {
@@ -529,6 +554,15 @@ BarWidget {
   }
 
   function refreshCounts() {
+    if (!root.loggedIn && !root.resumed) {
+      root.resumed = true
+      poller.send({ cmd: "resume" }, function(reply) {
+        if (reply.ok) root.savedLogin = reply.saved === true
+        if (reply.ok && reply.code) root.view = "code"
+        root.refreshCounts()
+      })
+      return
+    }
     poller.send({ cmd: "counts" }, function() { statusFile.reload() })
   }
 
@@ -735,6 +769,13 @@ BarWidget {
             onClicked: if (root.view === "ticket" && root.ticket) root.loadTicket(root.ticket.id); else root.loadList()
           }
           Action {
+            visible: root.savedLogin
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "󰌾"
+            tooltipText: strings.t("forget")
+            onClicked: root.forgetSaved()
+          }
+          Action {
             anchors.verticalCenter: parent.verticalCenter
             iconText: "󰍃"
             tooltipText: strings.t("logout")
@@ -796,6 +837,17 @@ BarWidget {
           spacing: Style.space(8)
           Choice { text: strings.t("login.enter"); enabled: !root.busy; onClicked: root.logIn() }
           Choice { text: strings.t("setup.change"); bordered: false; onClicked: { root.view = "setup"; root.say(""); root.focusView() } }
+        }
+        Choice {
+          text: (root.remember ? "☑ " : "☐ ") + strings.t("remember")
+          bordered: false
+          onClicked: root.remember = !root.remember
+        }
+        Choice {
+          visible: root.savedLogin
+          text: strings.t("forget")
+          bordered: false
+          onClicked: root.forgetSaved()
         }
       }
 

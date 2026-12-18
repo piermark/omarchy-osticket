@@ -68,8 +68,31 @@ OSTICKET_COUNTER=""
 - osTicket's API can only create tickets, so the plugin logs in as a browser does
   and reads the staff pages. It needs no change on the server. It was tested on
   osTicket **1.18.1**; another version may need adjusting.
-- The password and the code are never stored. The session cookie stays in
-  `$XDG_RUNTIME_DIR`, readable only by you, as do the attachments you open.
+- The code is never stored, and the password is not stored unless you tick
+  **Remember my username and password** when you log in.
+- The session cookie is kept in ~~/.local/state/omarchy/osticket-bar-session~~,
+  readable only by you, so a restart of the shell or of the computer does not ask
+  you to log in again while osTicket still accepts the session. When osTicket ends
+  it, you log in again. The attachments you open stay in `$XDG_RUNTIME_DIR`.
+- If a request waits more than 4 minutes for another osTicket request to finish,
+  it stops with a message instead of waiting forever. A helper that never exits is
+  stopped after 8 minutes.
+
+## Remembered login
+
+Tick **Remember my username and password** on the login screen to save them. They
+go to the system keyring through ~~secret-tool~~ (package ~~libsecret~~). If no
+keyring answers, they go to ~~~/.config/omarchy/osticket-bar-credentials~~, which
+only you can read (~~0600~~), and the panel tells you so.
+
+When the saved session is gone, the plugin logs in with the saved username and
+password. If osTicket asks for the second factor code, it still asks you for it:
+the code is never saved, and the second factor is never skipped. If osTicket
+refuses the saved password, the saved login is deleted.
+
+**Log out** ends the session and does not log in again with the saved login until
+you log in yourself. **Forget saved login**, in the login screen and in the top
+row of the panel, deletes the saved username, password and session.
 - The counter refreshes every 5 minutes, which **keeps the session alive**. Use
   the log out button to end it.
 - Office documents open read-only in LibreOffice, whatever the default program.

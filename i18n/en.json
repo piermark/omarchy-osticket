@@ -1,7 +1,7 @@
 {
   "title": "Tickets",
   "tooltip.login": "osTicket: log in",
-  "login.hint": "Log in with your osTicket user. The password is not saved.",
+  "login.hint": "Log in with your osTicket user. The password is saved only if you choose to remember it.",
   "login.user": "Username",
   "login.password": "Password",
   "login.enter": "Log in",
@@ -40,6 +40,9 @@
   "done.status": "Status changed",
   "done.claim": "Ticket claimed",
   "error.config": "osTicket's address is missing or not https: set it in %1",
+  "error.timeout": "The server took too long to answer. Try again.",
+  "error.busy": "Another osTicket request is still running. Try again in a moment.",
+  "error.stopped": "The request was stopped because it took too long. Try again.",
   "error.network": "Cannot reach the server. %1",
   "error.login": "The session has expired: log in again. What you were writing is kept.",
   "error.refused": "osTicket refused this. %1",
@@ -83,5 +86,8 @@
   "error.file": "File not uploaded, nothing was sent: %1",
   "error.clipboard": "There is no picture in the clipboard.",
   "error.date": "Invalid date: %1. Use YYYY-MM-DD HH:MM",
-  "open": "Open"
+  "open": "Open",
+  "remember": "Remember my username and password",
+  "remember.file": "No system keyring answered: the login is saved in a file only you can read (~/.config/omarchy/osticket-bar-credentials).",
+  "forget": "Forget saved login"
 }

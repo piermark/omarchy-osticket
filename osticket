@@ -3,9 +3,10 @@
 
 Reads one JSON command from stdin, prints one JSON reply. osTicket's API can
 only create tickets, so this logs in like a browser, second factor included, and
-reads the same pages. Password and code arrive on stdin, are sent to the server
-and are never stored. Only the session cookie is kept, in the login session's
-runtime directory (memory, readable by its user alone).
+reads the same pages. Password and code arrive on stdin and are sent to the
+server. The password is stored only if the user asks to remember it, in the
+system keyring or in a file only the user can read. The session cookie is kept
+in the user's state directory, readable only by the user, until it expires.
 
 Each cmd_ function below is a command.
 """
@@ -19,6 +20,7 @@ MAX_TEXT = 20000
 MAX_FILE = 64 * 1024 * 1024
 DEADLINE = 60  # seconds for a whole request, however slowly the server sends it
 FILE_DEADLINE = 180  # the same for attachments and PDFs, which can be large
+LOCK_WAIT = 240  # seconds to wait for another run of the helper to finish
 
 
 def read_deadline(r, limit, deadline):
@@ -68,6 +70,12 @@ def open_until(opener, req, deadline, timeout):
     if "e" in box:
         raise box["e"]
     return box["r"]
+
+
+def timed_out(e):
+    """Whether an error means the server (or the connection) took too long."""
+    reason = getattr(e, "reason", e)
+    return isinstance(e, TimeoutError) or isinstance(reason, TimeoutError) or str(reason) == "timed out"
 
 
 class Failure(Exception):
@@ -218,6 +226,8 @@ def setup(url="", **_):
         with open_until(urllib.request.build_opener(Redirects()), req, deadline, TIMEOUT) as r:
             page = Tree(read_deadline(r, MAX_BYTES, deadline).decode("utf-8", "replace")).root
     except (OSError, ValueError) as e:
+        if timed_out(e):
+            raise Failure("timeout")
         raise Failure("network", getattr(e, "reason", e))
     if not page.one("input", name="userid") or not page.one("input", name="__CSRFToken__"):
         raise Failure("address", url[:200])
@@ -262,6 +272,114 @@ def load_config():
     return re.sub(r"/(scp(/.*)?)?$", "", url) + "/scp/", values.get("OSTICKET_USER", ""), values.get("OSTICKET_COUNTER", "")
 
 
+def state_dir():
+    """Where the session is kept between restarts: readable only by the user."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    folder = os.path.join(base, "omarchy")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    return folder
+
+
+def flag_path(name):
+    return os.path.join(state_dir(), "osticket-bar-" + name)
+
+
+def set_flag(name, on):
+    try:
+        if on:
+            fd = os.open(flag_path(name), os.O_WRONLY | os.O_CREAT, 0o600)
+            os.close(fd)
+        else:
+            os.unlink(flag_path(name))
+    except OSError:
+        pass
+
+
+# --- remembered credentials ---------------------------------------------------------
+# Kept only when the user asks for it: in the system keyring through secret-tool,
+# or, when no keyring answers, in a file only the user can read. Never logged.
+
+CRED_ATTRS = ["application", "omarchy-osticket"]
+
+
+def credentials_file():
+    return os.path.join(os.path.dirname(config_path()), "osticket-bar-credentials")
+
+
+def keyring_available():
+    return shutil.which("secret-tool") is not None and bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+
+
+def keyring(args, stdin=None):
+    try:
+        p = subprocess.run(["secret-tool"] + args, input=stdin, capture_output=True, text=True, timeout=20)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def save_credentials(base, user, password):
+    """Returns where they were saved: "keyring" or "file"."""
+    data = json.dumps({"server": base, "user": user, "password": password})
+    if keyring_available():
+        code, _ = keyring(["store", "--label=osTicket (Omarchy bar)"] + CRED_ATTRS, data)
+        if code == 0:
+            try:
+                os.unlink(credentials_file())
+            except OSError:
+                pass
+            return "keyring"
+    path = credentials_file()
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".osticket-bar-credentials-")  # mode 600
+    with open(fd, "w", encoding="utf-8") as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return "file"
+
+
+def load_credentials(base):
+    """The saved user and password for this server, or None."""
+    data = None
+    if keyring_available():
+        code, out = keyring(["lookup"] + CRED_ATTRS)
+        if code == 0 and out.strip():
+            data = out
+    if data is None:
+        path = credentials_file()
+        try:
+            if os.stat(path).st_mode & 0o077:
+                return None  # readable by others: not trusted
+            with open(path, encoding="utf-8") as f:
+                data = f.read()
+        except OSError:
+            return None
+    try:
+        saved = json.loads(data)
+    except ValueError:
+        return None
+    if saved.get("server") != base or not saved.get("user") or not saved.get("password"):
+        return None
+    return saved["user"], saved["password"]
+
+
+def credentials_saved():
+    if keyring_available():
+        code, out = keyring(["lookup"] + CRED_ATTRS)
+        if code == 0 and out.strip():
+            return True
+    return os.path.exists(credentials_file())
+
+
+def forget_credentials():
+    if keyring_available():
+        keyring(["clear"] + CRED_ATTRS)
+    try:
+        os.unlink(credentials_file())
+    except OSError:
+        pass
+
+
 class Redirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
@@ -276,23 +394,38 @@ class Client:
         folder = os.environ.get("XDG_RUNTIME_DIR")
         if not folder:
             raise Failure("config", "XDG_RUNTIME_DIR")
-        self.file = os.path.join(folder, "osticket-bar-session")
+        self.runtime = folder
+        self.file = os.path.join(state_dir(), "osticket-bar-session")
         self.jar = http.cookiejar.LWPCookieJar()
+        old = os.path.join(folder, "osticket-bar-session")
+        if not os.path.exists(self.file) and os.path.exists(old):
+            try:  # a session from before it was kept across restarts
+                os.replace(old, self.file)
+            except OSError:
+                pass
         try:
             self.jar.load(self.file, ignore_discard=True)
         except (OSError, http.cookiejar.LoadError):
             pass
+        self.drop_expired()
         self.open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), Redirects()).open
 
+    def drop_expired(self):
+        now = time.time()
+        for cookie in list(self.jar):
+            if cookie.expires is not None and cookie.expires <= now:
+                self.jar.clear(cookie.domain, cookie.path, cookie.name)
+
     def save(self):
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.file), prefix="osticket-bar-")  # mode 600
+        self.drop_expired()
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.file), prefix=".osticket-bar-session-")  # mode 600
         os.close(fd)
         self.jar.save(tmp, ignore_discard=True)
         os.replace(tmp, self.file)
 
     def status(self, **changes):
         """What every screen's widget shows: counts, queue names, whether logged in."""
-        path = os.path.join(os.path.dirname(self.file), "osticket-bar-status.json")
+        path = os.path.join(self.runtime, "osticket-bar-status.json")
         try:
             with open(path, encoding="utf-8") as f:
                 state = json.load(f)
@@ -309,7 +442,7 @@ class Client:
         return new
 
     def forget(self):
-        shutil.rmtree(os.path.join(os.path.dirname(self.file), "osticket-bar-images"), ignore_errors=True)
+        shutil.rmtree(os.path.join(self.runtime, "osticket-bar-images"), ignore_errors=True)
         self.jar.clear()
         try:
             os.unlink(self.file)
@@ -339,7 +472,9 @@ class Client:
             reason = getattr(e, "reason", e)
             # The request may have arrived before the connection broke.
             refused = isinstance(reason, ConnectionRefusedError)
-            raise Failure("uncertain" if changes and not refused else "network", reason)
+            if changes and not refused:
+                raise Failure("uncertain")
+            raise Failure("timeout") if timed_out(e) else Failure("network", reason)
         if len(raw) > MAX_BYTES:
             raise Failure("page", "response too large")
         self.save()
@@ -410,11 +545,62 @@ def replace(pairs, **values):
 
 # --- commands ---------------------------------------------------------------------
 
-def cmd_login(c, user="", password="", **_):
+def cmd_login(c, user="", password="", remember=False, **_):
     c.forget()
+    set_flag("signed-out", False)
     _, _, body = c.request("login.php")
     data = {"__CSRFToken__": token(Tree(body).root), "do": "scplogin", "userid": user, "passwd": password, "ajax": "1"}
-    return after_login(c, c.request("login.php", data)[2], "refused")
+    reply = after_login(c, c.request("login.php", data)[2], "refused")
+    # The password was accepted (osTicket may still ask for its second factor).
+    if remember:
+        reply["saved"] = save_credentials(c.base, user, password)
+    elif credentials_saved():
+        forget_credentials()
+    return reply
+
+
+def cmd_resume(c, **_):
+    """At startup: log in with the remembered credentials when the saved session is gone.
+    osTicket's second factor is never skipped: if it asks for the code, the code is asked."""
+    if not len(c.jar):
+        c.status(loggedIn=False)
+    else:
+        try:
+            c.page("tickets.php")
+            return {"loggedIn": True, "saved": credentials_saved()}
+        except Failure as e:
+            if e.kind == "code":
+                return {"loggedIn": False, "code": True, "saved": credentials_saved()}
+            if e.kind != "login":
+                raise
+    if os.path.exists(flag_path("signed-out")):
+        return {"loggedIn": False, "saved": credentials_saved()}
+    saved = load_credentials(c.base)
+    if not saved:
+        return {"loggedIn": False, "saved": credentials_saved()}
+    try:
+        reply = cmd_login(c, saved[0], saved[1], remember=True)
+    except Failure as e:
+        if e.kind == "refused":  # the saved password no longer works
+            forget_credentials()
+            return {"loggedIn": False, "saved": False, "refused": True}
+        raise
+    if reply.get("code"):
+        return {"loggedIn": False, "code": True, "saved": True}
+    c.status(loggedIn=True)
+    return {"loggedIn": True, "saved": True}
+
+
+def cmd_forget(c=None, **_):
+    """Forget the remembered credentials and the saved session."""
+    forget_credentials()
+    if c:
+        try:
+            cmd_logout(c)
+        except Failure:
+            c.forget()
+    set_flag("signed-out", False)
+    return {"saved": False}
 
 
 def cmd_code(c, code="", **_):
@@ -583,6 +769,8 @@ def cmd_file(c, url="", name="", image=False, look=False, **_):
         with open_until(c, req, deadline, TIMEOUT) as r:
             final, raw = r.url, read_deadline(r, MAX_FILE + 1, deadline)
     except (OSError, ValueError) as e:
+        if timed_out(e):
+            raise Failure("timeout")
         raise Failure("network", getattr(e, "reason", e))
     if "login.php" in final:
         raise Failure("login")
@@ -594,7 +782,7 @@ def cmd_file(c, url="", name="", image=False, look=False, **_):
             kind = "webp"
         if not kind:
             raise Failure("page", "not an image")
-        folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
+        folder = os.path.join(c.runtime, "osticket-bar-images")
         os.makedirs(folder, mode=0o700, exist_ok=True)
         key = urllib.parse.parse_qs(urllib.parse.urlsplit(full).query).get("key", [""])[0]
         path = os.path.join(folder, hashlib.sha256(key.encode()).hexdigest()[:32] + "." + kind)
@@ -602,7 +790,7 @@ def cmd_file(c, url="", name="", image=False, look=False, **_):
             f.write(raw)
         return {"path": path}
     if look and os.path.splitext(name)[1][1:].lower() in OPENS:
-        folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
+        folder = os.path.join(c.runtime, "osticket-bar-images")
         os.makedirs(folder, mode=0o700, exist_ok=True)
         # A directory of its own, so the program shows the file's own name.
         return {"path": save(name, raw, tempfile.mkdtemp(dir=folder)), "open": True}
@@ -980,7 +1168,7 @@ def cmd_paste(c, **_):
         raise Failure("clipboard")
     if not raw.startswith(b"\x89PNG"):
         raise Failure("clipboard")
-    folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
+    folder = os.path.join(c.runtime, "osticket-bar-images")
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, time.strftime("schermata-%Y%m%d-%H%M%S.png"))
     with open(path, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
@@ -998,6 +1186,8 @@ def cmd_print(c, id="", **_):
         with open_until(c, req, deadline, 60) as r:
             raw = read_deadline(r, MAX_FILE, deadline)
     except (OSError, ValueError) as e:
+        if timed_out(e):
+            raise Failure("timeout")
         raise Failure("network", getattr(e, "reason", e))
     if not raw.startswith(b"%PDF"):
         raise Failure("page", "no PDF")
@@ -1155,6 +1345,7 @@ def cmd_claim(c, id="", **_):
 
 
 def cmd_logout(c, **_):
+    set_flag("signed-out", True)  # remembered credentials do not log in again until the user does
     try:
         _, tree = c.page("tickets.php")
         link = next((a["href"] for a in tree.all("a") if "logout.php?auth=" in a["href"]), None)
@@ -1181,7 +1372,17 @@ def main():
             lock = open(os.path.join(folder, "osticket-bar.lock"), "a")
         except OSError as e:
             raise Failure("config", e)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Wait for the lock, but not forever: a run stuck outside its own
+        # deadlines must not hold every later command.
+        give_up = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= give_up:
+                    raise Failure("busy")
+                time.sleep(0.2)
         if name == "setup":
             reply = {"ok": True, **setup(**order)}
         else:

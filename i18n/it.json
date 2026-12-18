@@ -1,7 +1,7 @@
 {
   "title": "Ticket",
   "tooltip.login": "osTicket: accedi",
-  "login.hint": "Accedi con il tuo utente osTicket. La password non viene salvata.",
+  "login.hint": "Accedi con il tuo utente osTicket. La password viene salvata solo se scegli di ricordarla.",
   "login.user": "Nome utente",
   "login.password": "Password",
   "login.enter": "Accedi",
@@ -40,6 +40,9 @@
   "done.status": "Stato cambiato",
   "done.claim": "Ticket preso in carico",
   "error.config": "Indirizzo di osTicket mancante o non https: impostalo in %1",
+  "error.timeout": "Il server ha impiegato troppo tempo a rispondere. Riprova.",
+  "error.busy": "Un'altra richiesta a osTicket è ancora in corso. Riprova tra poco.",
+  "error.stopped": "Richiesta interrotta perché impiegava troppo tempo. Riprova.",
   "error.network": "Server non raggiungibile. %1",
   "error.login": "Sessione scaduta: accedi di nuovo. Il testo che stavi scrivendo è conservato.",
   "error.refused": "osTicket ha rifiutato l'operazione. %1",
@@ -83,5 +86,8 @@
   "error.file": "File non caricato, non ho inviato nulla: %1",
   "error.clipboard": "Negli appunti non c'è un'immagine.",
   "error.date": "Data non valida: %1. Usa AAAA-MM-GG HH:MM",
-  "open": "Apri"
+  "open": "Apri",
+  "remember": "Ricorda utente e password",
+  "remember.file": "Nessun portachiavi di sistema ha risposto: l'accesso è salvato in un file leggibile solo da te (~/.config/omarchy/osticket-bar-credentials).",
+  "forget": "Dimentica l'accesso salvato"
 }
