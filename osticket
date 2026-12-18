@@ -9,7 +9,7 @@ runtime directory (memory, readable by its user alone).
 
 Each cmd_ function below is a command.
 """
-import datetime, fcntl, hashlib, html, mimetypes, subprocess, http.cookiejar, json, os, re, shutil, sys, tempfile, time
+import datetime, fcntl, hashlib, html, mimetypes, select, subprocess, http.cookiejar, json, os, re, shutil, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 
@@ -17,6 +17,30 @@ TIMEOUT = 25
 MAX_BYTES = 16 * 1024 * 1024
 MAX_TEXT = 20000
 MAX_FILE = 64 * 1024 * 1024
+DEADLINE = 60  # seconds for a whole request, however slowly the server sends it
+FILE_DEADLINE = 180  # the same for attachments and PDFs, which can be large
+
+
+def read_deadline(r, limit, deadline):
+    """Up to limit bytes of the reply, giving up once the monotonic deadline has passed."""
+    chunks, size = [], 0
+    while size < limit:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the server took too long to answer")
+        try:
+            fp = r.fp
+            getattr(fp, "raw", getattr(getattr(fp, "fp", None), "raw", None))._sock.settimeout(left)  # never waits past the deadline
+        except AttributeError:
+            pass
+        chunk = getattr(r, "read1", r.read)(min(65536, limit - size))  # HTTPError has no read1
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    if time.monotonic() > deadline:
+        raise TimeoutError("the server took too long to answer")
+    return b"".join(chunks)
 
 
 class Failure(Exception):
@@ -163,8 +187,9 @@ def setup(url="", **_):
         raise Failure("address", url[:200])
     try:
         req = urllib.request.Request(url + "/scp/login.php", headers={"User-Agent": "osticket-bar/1.0"})
+        deadline = time.monotonic() + DEADLINE
         with urllib.request.build_opener(Redirects()).open(req, timeout=TIMEOUT) as r:
-            page = Tree(r.read(MAX_BYTES).decode("utf-8", "replace")).root
+            page = Tree(read_deadline(r, MAX_BYTES, deadline).decode("utf-8", "replace")).root
     except (OSError, ValueError) as e:
         raise Failure("network", getattr(e, "reason", e))
     if not page.one("input", name="userid") or not page.one("input", name="__CSRFToken__"):
@@ -275,11 +300,12 @@ class Client:
         if csrf:
             req.add_header("X-CSRFToken", csrf)
             req.add_header("X-Requested-With", "XMLHttpRequest")
+        deadline = time.monotonic() + DEADLINE
         try:
             with self.open(req, timeout=TIMEOUT) as r:
-                status, url, raw = r.status, r.url, r.read(MAX_BYTES + 1)
+                status, url, raw = r.status, r.url, read_deadline(r, MAX_BYTES + 1, deadline)
         except urllib.error.HTTPError as e:
-            status, url, raw = e.code, e.url, e.read(1 << 20)
+            status, url, raw = e.code, e.url, read_deadline(e, 1 << 20, deadline)
         except Failure:
             raise
         except (OSError, ValueError) as e:
@@ -526,8 +552,9 @@ def cmd_file(c, url="", name="", image=False, look=False, **_):
         raise Failure("page", "not an osTicket file")
     req = urllib.request.Request(full, headers={"User-Agent": "osticket-bar/1.0"})
     try:
+        deadline = time.monotonic() + FILE_DEADLINE
         with c.open(req, timeout=TIMEOUT) as r:
-            final, raw = r.url, r.read(MAX_FILE + 1)
+            final, raw = r.url, read_deadline(r, MAX_FILE + 1, deadline)
     except (OSError, ValueError) as e:
         raise Failure("network", getattr(e, "reason", e))
     if "login.php" in final:
@@ -893,16 +920,38 @@ def attach(c, form, files, csrf):
     return out
 
 
+def clipboard_image():
+    """The clipboard's PNG, read in pieces and dropped as soon as it passes MAX_FILE."""
+    proc = subprocess.Popen(["wl-paste", "--type", "image/png"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    raw, deadline, fd = bytearray(), time.monotonic() + 20, proc.stdout.fileno()
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise Failure("clipboard")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            raw += chunk
+            if len(raw) > MAX_FILE:
+                raise Failure("clipboard")
+    finally:
+        proc.kill()
+        proc.stdout.close()
+        proc.wait()
+    return bytes(raw)
+
+
 def cmd_paste(c, **_):
     """The picture in the clipboard, as a file to attach."""
     try:
         kinds = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=5, text=True).stdout.split()
         if "image/png" not in kinds:
             raise Failure("clipboard")
-        raw = subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True, timeout=20).stdout
+        raw = clipboard_image()
     except (OSError, subprocess.TimeoutExpired):
         raise Failure("clipboard")
-    if not raw.startswith(b"\x89PNG") or len(raw) > MAX_FILE:
+    if not raw.startswith(b"\x89PNG"):
         raise Failure("clipboard")
     folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -918,8 +967,9 @@ def cmd_print(c, id="", **_):
         raise Failure("refused", "")
     req = urllib.request.Request(f"{c.base}tickets.php?id={id}&a=print&notes=0&events=0", headers={"User-Agent": "osticket-bar/1.0"})
     try:
+        deadline = time.monotonic() + FILE_DEADLINE
         with c.open(req, timeout=60) as r:
-            raw = r.read(MAX_FILE)
+            raw = read_deadline(r, MAX_FILE, deadline)
     except (OSError, ValueError) as e:
         raise Failure("network", getattr(e, "reason", e))
     if not raw.startswith(b"%PDF"):

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "community.osticket",
   "name": "osTicket",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Marco Porro",
   "description": "Count, search, read, answer and manage osTicket tickets from the bar.",
   "kinds": [
