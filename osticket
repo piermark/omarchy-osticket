@@ -1,0 +1,1123 @@
+#!/usr/bin/python3 -I
+"""Use osTicket's staff panel from the Omarchy bar.
+
+Reads one JSON command from stdin, prints one JSON reply. osTicket's API can
+only create tickets, so this logs in like a browser, second factor included, and
+reads the same pages. Password and code arrive on stdin, are sent to the server
+and are never stored. Only the session cookie is kept, in the login session's
+runtime directory (memory, readable by its user alone).
+
+Each cmd_ function below is a command.
+"""
+import datetime, fcntl, hashlib, html, mimetypes, subprocess, http.cookiejar, json, os, re, shutil, sys, tempfile, time
+import urllib.error, urllib.parse, urllib.request
+from html.parser import HTMLParser
+
+TIMEOUT = 25
+MAX_BYTES = 16 * 1024 * 1024
+MAX_TEXT = 20000
+MAX_FILE = 64 * 1024 * 1024
+
+
+class Failure(Exception):
+    """kind: config, network, login, code, refused, locked, uncertain, page"""
+
+    def __init__(self, kind, detail=""):
+        super().__init__(detail)
+        self.kind, self.detail = kind, str(detail)[:500]
+
+
+# --- a small, forgiving HTML tree ----------------------------------------------
+
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+# An opening tag on the left ends an open one on the right, up to the barrier.
+CLOSES = {"li": ({"li"}, {"ul", "ol"}), "option": ({"option"}, {"select"}), "tr": ({"tr", "td", "th"}, {"table"}),
+          "td": ({"td", "th"}, {"tr", "table"}), "th": ({"td", "th"}, {"tr", "table"})}
+
+
+class Node:
+    def __init__(self, tag, attrs=(), parent=None):
+        self.tag, self.parent, self.children = tag, parent, []
+        self.attrs = {k: v or "" for k, v in attrs}
+
+    def __getitem__(self, name):
+        return self.attrs.get(name, "")
+
+    @property
+    def classes(self):
+        return self["class"].split()
+
+    def walk(self):
+        stack = list(reversed(self.children))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, Node):
+                yield node
+                stack.extend(reversed(node.children))
+
+    def all(self, tag=None, cls=None, **attrs):
+        return [n for n in self.walk() if (not tag or n.tag == tag) and (not cls or cls in n.classes)
+                and all(n[k] == v for k, v in attrs.items())]
+
+    def one(self, *args, **kw):
+        return next(iter(self.all(*args, **kw)), None)
+
+    def text(self):
+        return " ".join(to_text(self).split())
+
+
+class Tree(HTMLParser):
+    def __init__(self, source):
+        super().__init__(convert_charrefs=True)
+        self.root = self.top = Node("root")
+        self.feed(source)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in CLOSES:
+            ends, barrier = CLOSES[tag]
+            node, last = self.top, None
+            while node.parent and node.tag not in barrier:
+                if node.tag in ends:
+                    last = node
+                node = node.parent
+            if last:
+                self.top = last.parent
+        node = Node(tag, attrs, self.top)
+        self.top.children.append(node)
+        if tag not in VOID:
+            self.top = node
+
+    def handle_startendtag(self, tag, attrs):
+        self.top.children.append(Node(tag, attrs, self.top))
+
+    def handle_endtag(self, tag):
+        node = self.top
+        while node.parent and node.tag != tag:
+            node = node.parent
+        if node.parent:
+            self.top = node.parent
+
+    def handle_data(self, data):
+        self.top.children.append(data)
+
+
+BLOCKS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "ul", "ol", "table", "hr"}
+
+
+def to_text(node):
+    out = []
+
+    def visit(n, pre=False):
+        if isinstance(n, str):
+            # \r marks a line break to keep in text that is already laid out.
+            out.append(n.replace("\r", "").replace("\n", "\n\r") if pre else re.sub(r"\s+", " ", n))
+            return
+        pre = pre or n.tag == "pre" or "pre-wrap" in n["style"]
+        if n.tag in ("script", "style", "head", "select", "textarea"):
+            return
+        if n.tag in BLOCKS:
+            out.append("\n")
+        if n.tag == "li":
+            out.append("• ")
+        if n.tag == "img":
+            out.append("🖼" + (" " + n["alt"] if n["alt"] else ""))
+        before = len(out)
+        for child in n.children:
+            visit(child, pre)
+        if n.tag == "a" and re.match(r"https?://", n["href"]):
+            label = "".join(out[before:]).strip()
+            if n["href"].rstrip("/") not in (label, "http://" + label, "https://" + label):
+                out.append(f" ({n['href']})")
+        if n.tag in ("td", "th"):
+            out.append("  ")
+        if n.tag in BLOCKS and n.tag != "br":
+            out.append("\n")
+
+    visit(node)
+    lines = [line[1:].rstrip() if line.startswith("\r") else re.sub(r"[ \t]+", " ", line).strip() for line in "".join(out).replace("\xa0", " ").split("\n")]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return re.sub(r"\n\n(?=• )", "\n", text)
+
+
+# --- talking to the server -------------------------------------------------------
+
+def config_path():
+    return os.environ.get("OSTICKET_BAR_CONFIG") or os.path.expanduser("~/.config/omarchy/osticket-bar.env")
+
+
+def allowed(url):
+    parts = urllib.parse.urlsplit(url)
+    local = parts.hostname in ("127.0.0.1", "localhost")
+    # A password is sent there: never in the clear.
+    return bool(parts.hostname) and (parts.scheme == "https" or (parts.scheme == "http" and local))
+
+
+def setup(url="", **_):
+    """Saves the address typed in the panel, once a login page answers there."""
+    url = url.strip()
+    if "://" not in url:
+        url = "https://" + url
+    url = re.sub(r"/(scp(/.*)?)?$", "", url.split("?")[0].split("#")[0])
+    if not allowed(url) or re.search(r"""[\s"'\\$`]""", url):
+        raise Failure("address", url[:200])
+    try:
+        req = urllib.request.Request(url + "/scp/login.php", headers={"User-Agent": "osticket-bar/1.0"})
+        with urllib.request.build_opener(Redirects()).open(req, timeout=TIMEOUT) as r:
+            page = Tree(r.read(MAX_BYTES).decode("utf-8", "replace")).root
+    except (OSError, ValueError) as e:
+        raise Failure("network", getattr(e, "reason", e))
+    if not page.one("input", name="userid") or not page.one("input", name="__CSRFToken__"):
+        raise Failure("address", url[:200])
+    path, line = config_path(), f'OSTICKET_URL="{url}"'
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+    except OSError:
+        old = ""
+    new, n = re.subn(r"(?m)^\s*OSTICKET_URL\s*=.*$", lambda m: line, old)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".osticket-bar-")  # mode 600
+    with open(fd, "w", encoding="utf-8") as f:
+        f.write(new if n else line + "\n" + old)
+    os.replace(tmp, path)
+    client = Client()
+    if client.base != old_base(old):  # the old server's session means nothing here
+        client.forget()
+        client.status(loggedIn=False, counts={}, queues=[], time=0)
+    return {"url": url}
+
+
+def old_base(text):
+    m = re.search(r"""(?m)^\s*OSTICKET_URL\s*=\s*["']?([^"'\s]*)""", text)
+    return re.sub(r"/(scp(/.*)?)?$", "", m[1]) + "/scp/" if m else ""
+
+
+def load_config():
+    path = config_path()
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"""\s*(OSTICKET_\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]*))""", line)
+                if m:
+                    values[m[1]] = m[2] or m[3] or m[4] or ""
+    except OSError:
+        pass
+    url = values.get("OSTICKET_URL", "")
+    if not allowed(url):
+        raise Failure("config", path.replace(os.path.expanduser("~"), "~", 1))
+    return re.sub(r"/(scp(/.*)?)?$", "", url) + "/scp/", values.get("OSTICKET_USER", ""), values.get("OSTICKET_COUNTER", "")
+
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            raise Failure("network", f"redirected to {new.scheme}://{new.netloc}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class Client:
+    def __init__(self):
+        self.base, self.user, self.counter = load_config()
+        folder = os.environ.get("XDG_RUNTIME_DIR")
+        if not folder:
+            raise Failure("config", "XDG_RUNTIME_DIR")
+        self.file = os.path.join(folder, "osticket-bar-session")
+        self.jar = http.cookiejar.LWPCookieJar()
+        try:
+            self.jar.load(self.file, ignore_discard=True)
+        except (OSError, http.cookiejar.LoadError):
+            pass
+        self.open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), Redirects()).open
+
+    def save(self):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.file), prefix="osticket-bar-")  # mode 600
+        os.close(fd)
+        self.jar.save(tmp, ignore_discard=True)
+        os.replace(tmp, self.file)
+
+    def status(self, **changes):
+        """What every screen's widget shows: counts, queue names, whether logged in."""
+        path = os.path.join(os.path.dirname(self.file), "osticket-bar-status.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+        if not changes:
+            return state
+        new = {**state, **changes}
+        if new != state:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="osticket-bar-")
+            with open(fd, "w", encoding="utf-8") as f:
+                json.dump(new, f)
+            os.replace(tmp, path)
+        return new
+
+    def forget(self):
+        shutil.rmtree(os.path.join(os.path.dirname(self.file), "osticket-bar-images"), ignore_errors=True)
+        self.jar.clear()
+        try:
+            os.unlink(self.file)
+        except OSError:
+            pass
+
+    def request(self, path, data=None, csrf=None, changes=False, content_type=""):
+        """Returns (status, final url, body). changes: a POST whose outcome matters."""
+        body = None if data is None or isinstance(data, bytes) else urllib.parse.urlencode(data).encode()
+        req = urllib.request.Request(urllib.parse.urljoin(self.base, path), data=body,
+                                     headers={"User-Agent": "osticket-bar/1.0", "Referer": self.base + "tickets.php"})
+        if isinstance(data, bytes):
+            req.data = data
+            req.add_header("Content-Type", content_type)
+        if csrf:
+            req.add_header("X-CSRFToken", csrf)
+            req.add_header("X-Requested-With", "XMLHttpRequest")
+        try:
+            with self.open(req, timeout=TIMEOUT) as r:
+                status, url, raw = r.status, r.url, r.read(MAX_BYTES + 1)
+        except urllib.error.HTTPError as e:
+            status, url, raw = e.code, e.url, e.read(1 << 20)
+        except Failure:
+            raise
+        except (OSError, ValueError) as e:
+            reason = getattr(e, "reason", e)
+            # The request may have arrived before the connection broke.
+            refused = isinstance(reason, ConnectionRefusedError)
+            raise Failure("uncertain" if changes and not refused else "network", reason)
+        if len(raw) > MAX_BYTES:
+            raise Failure("page", "response too large")
+        self.save()
+        return status, url, raw.decode("utf-8", "replace")
+
+    def page(self, path, data=None, changes=False):
+        if not len(self.jar):
+            raise Failure("login")
+        status, url, body = self.request(path, data, changes=changes)
+        tree = Tree(body).root
+        if url.split("?")[0].endswith("/scp/login.php"):
+            raise Failure("code" if second_factor(tree) else "login")
+        if status >= 400:
+            raise Failure("page", f"HTTP {status} {tree.text()[:200]}")
+        return url, tree
+
+    def ajax(self, path, data=None, csrf=None, changes=False):
+        status, _, body = self.request("ajax.php/" + path, data, csrf or "-", changes)
+        if status == 403 and "Must login" in body:
+            raise Failure("login")
+        return status, body
+
+
+def second_factor(tree):
+    return next((f for f in tree.all("form") if f.one("input", name="do", value="2fa")), None)
+
+
+def token(tree):
+    field = tree.one("input", name="__CSRFToken__") or tree.one("meta", name="csrf_token")
+    value = field and (field["value"] or field["content"])
+    if not value:
+        raise Failure("page", "no CSRF token")
+    return value
+
+
+def fields(form):
+    """What a browser would submit for this form, buttons and files aside."""
+    out, radios = [], {}
+    for n in form.walk():
+        name = n["name"]
+        if not name or "disabled" in n.attrs:
+            continue
+        if n.tag == "input":
+            kind = n["type"].lower() or "text"
+            if kind == "radio":
+                if "checked" in n.attrs:
+                    radios[name] = n["value"]
+            elif kind == "checkbox":
+                if "checked" in n.attrs:
+                    out.append((name, n["value"] or "on"))
+            elif kind not in ("submit", "reset", "button", "file", "image"):
+                out.append((name, n["value"]))
+        elif n.tag == "textarea":
+            out.append((name, "".join(c for c in n.children if isinstance(c, str))))
+        elif n.tag == "select":
+            options = [o for o in n.all("option") if "disabled" not in o.attrs]
+            chosen = [o for o in options if "selected" in o.attrs]
+            if "multiple" not in n.attrs:
+                chosen = chosen[-1:] or options[:1]
+            out += [(name, o["value"]) for o in chosen]
+    return out + list(radios.items())
+
+
+def replace(pairs, **values):
+    names = {k.replace("__", "-"): v for k, v in values.items()}
+    return [(k, v) for k, v in pairs if k not in names] + list(names.items())
+
+
+# --- commands ---------------------------------------------------------------------
+
+def cmd_login(c, user="", password="", **_):
+    c.forget()
+    _, _, body = c.request("login.php")
+    data = {"__CSRFToken__": token(Tree(body).root), "do": "scplogin", "userid": user, "passwd": password, "ajax": "1"}
+    return after_login(c, c.request("login.php", data)[2], "refused")
+
+
+def cmd_code(c, code="", **_):
+    _, url, body = c.request("login.php")
+    tree = Tree(body).root
+    form = second_factor(tree)
+    if not form:
+        if not url.split("?")[0].endswith("/login.php"):
+            return {}  # already in
+        raise Failure("login")
+    entry = next((i for i in form.all("input") if i["name"] and i["type"].lower() in ("", "text", "number", "tel", "password")), None)
+    if not entry:
+        raise Failure("page", "no code field")
+    data = [(k, v) for k, v in fields(form) if k != entry["name"]] + [(entry["name"], code.replace(" ", "")), ("ajax", "1")]
+    return after_login(c, c.request("login.php", data)[2], "refused")
+
+
+def after_login(c, body, wrong):
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        raise Failure("page", "unexpected reply to the login")
+    if reply.get("status") != 302:
+        raise Failure(wrong, html.unescape(re.sub(r"<[^>]+>", "", str(reply.get("message", "")))))
+    _, url, body = c.request("login.php")
+    if url.split("?")[0].endswith("/login.php"):
+        if second_factor(Tree(body).root):
+            return {"code": True}
+        raise Failure("login")
+    return {}
+
+
+def hidden(node, stop=None):
+    while node and node is not stop:
+        if re.search(r"display\s*:\s*none", node["style"]):
+            return True
+        node = node.parent
+    return False
+
+
+def notice(tree):
+    found = [n for i in ("msg_error", "msg_warning") for n in tree.all(id=i)]
+    return " · ".join(n.text() for n in found if n.tag != "span" and n.text() and not hidden(n))[:500]
+
+
+def queues(tree):
+    out, seen = [], set()
+    for top in tree.all("li", "top-queue"):
+        names = {}
+        for a in top.all("a"):
+            m = re.search(r"tickets\.php\?queue=(\d+)$", a["href"])
+            if not m or m[1] in seen:
+                continue
+            seen.add(m[1])
+            name = re.sub(r"\s*\(\s*-?\s*\)$", "", a.text())
+            # Its nearest listed ancestor gives the rest of the path.
+            parent, li = "", a.parent
+            while li is not top and li.parent:
+                li = li.parent
+                if li.tag == "li" and id(li) in names:
+                    parent = names[id(li)]
+                    break
+            own = a.parent
+            while own.tag != "li" and own.parent:
+                own = own.parent
+            names[id(own)] = f"{parent} › {name}" if parent else name
+            out.append({"id": m[1], "name": names[id(own)]})
+    return out
+
+
+def cmd_list(c, queue="", query="", page=1, **_):
+    if query:
+        args = {"a": "search", "query": query[:200]}
+    elif str(queue).isdigit():
+        args = {"queue": queue}
+    else:
+        args = {}
+    if int(page) > 1:
+        args["p"] = int(page)
+    _, tree = c.page("tickets.php" + ("?" + urllib.parse.urlencode(args) if args else ""))
+    table = next((t for t in tree.all("table") if {"queue", "tickets"} <= set(t.classes)), None)
+    if not table:
+        raise Failure("page", notice(tree) or "no ticket list")
+    heads = [th.text() for th in table.all("th")]
+    tickets = []
+    for tr in table.all("tr"):
+        cells = [n for n in tr.children if isinstance(n, Node) and n.tag == "td"]
+        link = re.search(r"tickets\.php\?id=(\d+)", " ".join(a["href"] for a in tr.all("a")))
+        box = tr.one("input", name="tids[]")
+        tid = box["value"] if box else link and link[1]
+        if not tid or len(cells) != len(heads):
+            continue
+        number = subject = ""
+        rest = []
+        for head, cell in zip(heads, cells):
+            value = cell.text()[:300]
+            if not head or not value:
+                continue
+            linked = any("tickets.php?id=" in a["href"] for a in cell.all("a"))
+            if linked and not number and re.fullmatch(r"#?[\w-]*\d[\w-]*", value):
+                number = value.lstrip("#")
+            elif linked and not subject:
+                # The link alone: beside it osTicket counts the messages.
+                link = next((x for x in cell.all("a") if "tickets.php?id=" in x["href"] and x.text()), cell)
+                subject = link.text()[:300]
+            else:
+                rest.append({"label": head, "value": value})
+        tickets.append({"id": tid, "number": number, "subject": subject or number, "fields": rest[:10]})
+    nav = queues(tree)
+    if nav:
+        c.status(loggedIn=True, queues=nav)
+    title = next((h.text() for h in tree.all("h2") if h.one("i", "icon-refresh")), "")
+    last = next((n for n in tree.all("li", "active") if n.one("a") and "queue=" in n.one("a")["href"]), None)
+    current = str(queue) or (re.search(r"queue=(\d+)", last.one("a")["href"]) or [0, ""])[1] if last or queue else ""
+    # A search does not know its total and links pages that are empty: trust a full one only.
+    shown = re.search(r"(\d+)\s*-\s*(\d+)", " ".join(n.text() for n in tree.all("span", "faded")))
+    size = int(shown[2]) - int(shown[1]) + 1 if shown else 1
+    pages = [int(m) for m in re.findall(r"[?&]p=(\d+)", " ".join(a["href"] for a in tree.all("a")))]
+    return {"tickets": tickets, "queues": nav, "queue": "" if query else current, "title": title,
+            "page": int(page), "more": len(tickets) >= size and any(p > int(page) for p in pages), "notice": notice(tree)}
+
+
+def cmd_counts(c, **_):
+    """The counter in the bar. The widgets of two screens share one answer."""
+    state = c.status()
+    if not len(c.jar):
+        c.status(loggedIn=False)
+        raise Failure("login")
+    if time.time() - state.get("time", 0) < 45 and state.get("counts"):
+        return {}
+    status, body = c.ajax("queue/counts")
+    try:
+        counts = {re.sub(r"\D", "", str(k)): str(v)[:12] for k, v in json.loads(body).items()}
+    except (ValueError, AttributeError):
+        raise Failure("page", f"HTTP {status}")
+    c.status(loggedIn=True, counts=counts, time=int(time.time()), counter=c.counter)
+    return {}
+
+
+IMAGE_NAME = re.compile(r"\.(png|jpe?g|gif|webp|bmp)$", re.I)
+IMAGE_MAGIC = ((b"\x89PNG", "png"), (b"\xff\xd8\xff", "jpg"), (b"GIF8", "gif"), (b"BM", "bmp"))
+
+
+def file_path(c, url):
+    """The full address of an osTicket file, or None for anything else."""
+    full, home = urllib.parse.urljoin(c.base, url), urllib.parse.urlsplit(c.base)
+    parts = urllib.parse.urlsplit(full)
+    same = (parts.scheme, parts.netloc) == (home.scheme, home.netloc)
+    return full if url and same and parts.path == home.path.removesuffix("scp/") + "file.php" else None
+
+
+# Opened with a click. Programs, web pages and documents with macros are only saved.
+OPENS = {"pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "txt", "log", "csv", "rtf", "doc", "docx", "xls",
+         "xlsx", "ppt", "pptx", "odt", "ods", "odp", "eml", "msg", "mp4", "mov", "mp3", "wav", "zip", "7z"}
+
+
+def cmd_file(c, url="", name="", image=False, look=False, **_):
+    """Images to show and files to open go to the session's runtime directory,
+    which is in memory and emptied on logging out; files to keep to Downloads."""
+    full = file_path(c, url)
+    if not full:
+        raise Failure("page", "not an osTicket file")
+    req = urllib.request.Request(full, headers={"User-Agent": "osticket-bar/1.0"})
+    try:
+        with c.open(req, timeout=TIMEOUT) as r:
+            final, raw = r.url, r.read(MAX_FILE + 1)
+    except (OSError, ValueError) as e:
+        raise Failure("network", getattr(e, "reason", e))
+    if "login.php" in final:
+        raise Failure("login")
+    if len(raw) > MAX_FILE:
+        raise Failure("page", "file too large")
+    if image:
+        kind = next((k for magic, k in IMAGE_MAGIC if raw.startswith(magic)), None)
+        if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            kind = "webp"
+        if not kind:
+            raise Failure("page", "not an image")
+        folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        key = urllib.parse.parse_qs(urllib.parse.urlsplit(full).query).get("key", [""])[0]
+        path = os.path.join(folder, hashlib.sha256(key.encode()).hexdigest()[:32] + "." + kind)
+        with open(path, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            f.write(raw)
+        return {"path": path}
+    if look and os.path.splitext(name)[1][1:].lower() in OPENS:
+        folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        # A directory of its own, so the program shows the file's own name.
+        return {"path": save(name, raw, tempfile.mkdtemp(dir=folder)), "open": True}
+    return {"path": save(name, raw)}
+
+
+def save(name, raw, folder=None):
+    folder = folder or downloads()
+    os.makedirs(folder, exist_ok=True)
+    # The name comes from whoever wrote the ticket.
+    name = re.sub(r"[\x00-\x1f/\\]", "_", name).strip(" .")[:150] or "allegato"
+    stem, ext = os.path.splitext(name)
+    for n in range(1000):
+        path = os.path.join(folder, f"{stem} ({n}){ext}" if n else name)
+        try:
+            with open(path, "xb") as f:
+                f.write(raw)
+            return path
+        except FileExistsError:
+            continue
+    raise Failure("page", "cannot save the file")
+
+
+def downloads():
+    try:
+        with open(os.path.expanduser("~/.config/user-dirs.dirs"), encoding="utf-8") as f:
+            m = re.search(r'^XDG_DOWNLOAD_DIR="(.+)"', f.read(), re.M)
+        if m:
+            return m[1].replace("$HOME", os.path.expanduser("~"))
+    except OSError:
+        pass
+    return os.path.expanduser("~/Downloads")
+
+
+def ticket_page(c, tid):
+    if not str(tid).isdigit():
+        raise Failure("page", "bad ticket id")
+    _, tree = c.page(f"tickets.php?id={tid}")
+    if not tree.one("div", id="ticket_thread"):
+        raise Failure("page", notice(tree) or "ticket not available")
+    return tree
+
+
+def statuses(tree, tid):
+    menu, out = tree.one(id="action-dropdown-statuses"), []
+    for a in menu.all("a") if menu else []:
+        m = re.search(rf"tickets/{tid}/status/(close|reopen)/(\d+)$", a["href"])
+        if m:
+            out.append({"id": m[2], "name": a.text(), "closes": m[1] == "close"})
+    return out
+
+
+# The entries of osTicket's own menus this can show, in the order to offer them.
+ACTIONS = ("assign/agents", "assign/teams", "release", "transfer", "referrals", "mark/answered", "mark/unanswered",
+           "mark/overdue", "change-user", "add-cc", "status/delete")
+
+
+def actions(tree, tid):
+    links = {a["href"] for a in tree.all("a")}
+    found = {a for a in ACTIONS if f"#tickets/{tid}/{a}" in links}
+    if any(re.fullmatch(r"#thread/\d+/add-collaborator/addcc", x) for x in links):
+        found.add("add-cc")
+    return [a for a in ACTIONS if a in found]
+
+
+def canned(tree):
+    menu = tree.one("select", id="cannedResp")
+    return [{"id": o["value"], "name": o.text()[:200]} for o in menu.all("option")
+            if o["value"].isdigit() and o["value"] != "0"] if menu else []
+
+
+def cmd_ticket(c, id="", **_):
+    tree = ticket_page(c, id)
+    info = []
+    for table in tree.all("table", "ticket_info"):
+        for tr in table.all("tr"):
+            cells = [n for n in tr.children if isinstance(n, Node)]
+            if len(cells) == 2 and cells[0].tag == "th" and cells[1].tag == "td" and not cells[1].one("table"):
+                cell = cells[1]
+                # Menus folded inside the cell are not its value.
+                for menu in cell.all("div", "action-dropdown") + [n for n in cell.all() if "collaborators" in n["href"]]:
+                    if menu in menu.parent.children:
+                        menu.parent.children.remove(menu)
+                value = re.sub(r"\s*\((\d+)?\)", "", cell.text()).strip(" —")
+                edit = next((m[1] for a in cell.all("a") for m in [re.search(rf"^#tickets/{id}/(field/\w+/edit)$", a["href"])] if m), "")
+                if value or edit:
+                    info.append({"label": cells[0].text().rstrip(": "), "value": value[:300], "edit": edit})
+    entries = []
+    for div in tree.all("div", "thread-entry"):
+        header, body = div.one("div", "header"), div.one("div", "thread-body")
+        if not header or not body:
+            continue
+        files = [{"name": a.text()[:200], "url": a["href"], "image": bool(IMAGE_NAME.search(a.text()))}
+                 for a in body.all("a", "filename") if file_path(c, a["href"])]
+        for box in body.all("div", "attachments"):
+            box.parent.children.remove(box)
+        # Only images kept on the server: loading others would tell their sender.
+        files += [{"name": (i["alt"] or i["title"])[:200], "url": i["src"], "image": True, "inline": True}
+                  for i in body.all("img") if file_path(c, i["src"])]
+        when, who, title = header.one("time"), header.one("b"), header.one("span", "title")
+        kind = next((k for k in ("message", "response", "note", "system") if k in div.classes), "message")
+        entries.append({"kind": kind, "who": who.text()[:120] if who else "", "when": when.text() if when else "",
+                        "title": title.text()[:200] if title else "", "text": to_text(body)[:MAX_TEXT], "files": files})
+    number, subject = tree.one("h2"), tree.one("div", "tixTitle")
+    reply, to = tree.one("form", id="reply"), tree.one(id="user-row")
+    copies = reply.one("select", id="collabselection") if reply else None
+    area = reply.one("textarea", id="response") if reply else None
+    heading = next((h.text() for h in tree.all("h2") if h.one("i", "icon-refresh")), number.text() if number else "")
+    return {"id": str(id), "heading": heading, "subject": subject.text() if subject else "",
+            "info": info, "actions": actions(tree, id), "canned": canned(tree),
+            "canAttach": bool(reply and upload_slot(reply)), "entries": entries[-200:], "statuses": statuses(tree, id), "notice": notice(tree),
+            "canReply": bool(reply), "canClaim": bool(tree.one("a", href=f"#tickets/{id}/claim")), "canNote": bool(tree.one("form", id="note")),
+            "recipient": to.one("a").text() if to and to.one("a") else "",
+            "copies": [o.text() for o in copies.all("option") if "selected" in o.attrs] if copies else [],
+            # What was left half written in the browser: sending would delete it.
+            "draft": to_text(Tree(fields_text(area)).root) if area else "",
+            "url": f"{c.base}tickets.php?id={id}"}
+
+
+def fields_text(area):
+    return "".join(n for n in area.children if isinstance(n, str))
+
+
+# --- osTicket's dialogs, whatever fields they have ---------------------------------
+
+def describe(form, everything=False):
+    """The fields a person fills in, for the panel to draw."""
+    out = []
+    for n in form.walk():
+        kind = n["type"].lower() or "text"
+        if n.tag not in ("input", "select", "textarea") or not n["name"] or "disabled" in n.attrs:
+            continue
+        if n.tag == "input" and kind not in ("text", "email", "tel", "number", "url", "checkbox", "date"):
+            continue
+        if hidden(n, form) and not everything:
+            continue
+        label = next((x.text() for x in form.all("label") if n["id"] and x["for"] == n["id"].lstrip("_") and x.text()), "") \
+            or next((x.text() for x in form.all("label") if n["id"] and x["for"] == n["id"] and x.text()), "")
+        box = n.parent
+        while box is not form and not label and kind == "checkbox":
+            if box.tag == "label":
+                label = box.text()
+            box = box.parent
+        row = n.parent
+        while not label and row and row is not form:
+            if row.tag == "tr":
+                cell = next((c for c in row.children if isinstance(c, Node) and c.tag in ("td", "th")), None)
+                label = cell.text() if cell and n not in list(cell.walk()) else ""
+                break
+            row = row.parent
+        required = "*" in label
+        label = label.replace("*", "").strip(" :")
+        field = {"name": n["name"], "label": label[:200] or (n["placeholder"] or n["data-placeholder"])[:200],
+                 "hint": n["placeholder"][:200] if label else "", "required": required, "value": n["value"], "type": "text"}
+        if n.tag == "textarea":
+            field.update(type="area", value=to_text(Tree(fields_text(n)).root))
+        elif n.tag == "select":
+            chosen = [o["value"] for o in n.all("option") if "selected" in o.attrs]
+            options = [{"value": o["value"], "label": o.text()[:200]} for o in n.all("option") if o["value"] or o.text()]
+            field.update(type="select", options=options[:3000], value=(chosen or [options[0]["value"] if options else ""])[-1])
+        elif kind == "checkbox":
+            # Several boxes share a name; the value tells them apart.
+            field.update(type="check", name=n["name"] + "=" + (n["value"] or "on"), value="checked" in n.attrs)
+        elif "dp" in n.classes:
+            field.update(type="date", value=date_shown(form, n))
+        out.append(field)
+    return out
+
+
+def date_shown(form, field):
+    """The value of a date field as 2026-12-31 10:00, from the format its picker names."""
+    script = next((t for t in map(fields_text, form.all("script")) if f'name="{field["name"]}"' in t), "")
+    day = re.search(r"dateFormat:\s*'([^']+)'", script)
+    clock = re.search(r"timeFormat:\s*[\"']([^\"']+)[\"']", script)
+    if not field["value"] or not day:
+        return field["value"]
+    codes = {"yy": "%Y", "y": "%y", "MM": "%B", "M": "%b", "mm": "%m", "m": "%m", "dd": "%d", "d": "%d"}
+    layout = re.sub(r"yy|y|MM|M|mm|m|dd|d", lambda m: codes[m[0]], day[1])
+    if clock:
+        codes = {"HH": "%H", "H": "%H", "hh": "%I", "h": "%I", "mm": "%M", "m": "%M", "ss": "%S", "s": "%S", "TT": "%p", "tt": "%p", "T": "%p", "t": "%p"}
+        layout += " " + re.sub(r"HH|H|hh|h|mm|m|ss|s|TT|tt|T|t", lambda m: codes[m[0]], clock[1])
+    try:
+        return time.strftime("%Y-%m-%d %H:%M" if clock else "%Y-%m-%d", time.strptime(" ".join(field["value"].split()), layout))
+    except ValueError:
+        return field["value"]
+
+
+def date_sent(value):
+    """As osTicket's page sends it: the moment in UTC, the time being this computer's."""
+    try:
+        when = datetime.datetime.strptime(value, "%Y-%m-%d %H:%M" if ":" in value else "%Y-%m-%d")
+    except ValueError:
+        # osTicket would turn what it cannot read into a date of 1999.
+        raise Failure("date", value[:40])
+    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def fill(form, values):
+    """The form's data with the person's values put in."""
+    rich = {n["name"] for n in form.all("textarea") if "richtext" in n.classes}
+    dates = {n["name"]: date_shown(form, n) for n in form.all("input", "dp")}
+    # What the form came with is in the server's format; a browser rewrites it too.
+    values = {**{k: v for k, v in dates.items() if v}, **values}
+    data = fields(form)
+    for name, value in values.items():
+        box, _, val = name.rpartition("=")
+        if isinstance(value, bool):
+            data = [(k, v) for k, v in data if not (k == box and v == val)] + ([(box, val)] if value else [])
+        else:
+            value = str(value)
+            if name in dates and value.strip():
+                value = date_sent(value.strip())
+            data = [(k, v) for k, v in data if k != name] + [(name, "<p>" + to_html(value) + "</p>" if name in rich and value.strip() else value)]
+    return data
+
+
+def dialog(c, tid, action):
+    if action not in ACTIONS and not re.fullmatch(r"field/\w+/edit", action):
+        raise Failure("page", "unknown action")
+    tree = ticket_page(c, tid)
+    if action not in actions(tree, tid) and not tree.one("a", href=f"#tickets/{tid}/{action}"):
+        raise Failure("refused", "")
+    code, body = c.ajax(f"tickets/{tid}/{action}")
+    page = Tree(body).root
+    form = next((f for f in page.all("form") if f["action"].startswith("#tickets/")), None)
+    if code != 200 or not form:
+        raise Failure("refused", page.text()[:300])
+    return token(tree), page, form
+
+
+def cmd_form(c, id="", action="", **_):
+    _, page, form = dialog(c, id, action)
+    button = form.one("input", type="submit")
+    found = describe(form, everything=action == "referrals")
+    said = [n.text() for n in form.all("p") + form.all("strong") if n.text() and not n.one("input") and not n.one("textarea")]
+    return {"action": action, "title": (page.one("h3") or page.one("h2") or Node("x")).text()[:200], "fields": found,
+            "text": "\n".join(dict.fromkeys(said))[:600], "submit": button["value"] if button else ""}
+
+
+def cmd_submit(c, id="", action="", values=None, **_):
+    csrf, _, form = dialog(c, id, action)
+    code, body = c.ajax(form["action"].lstrip("#"), fill(form, values or {}), csrf, changes=True)
+    if code == 201:
+        return {}
+    page = Tree(body).root
+    errors = [n.text() for n in page.all(cls="error") + page.all(cls="error-banner") if n.text() not in ("", "*")]
+    raise Failure("refused", notice(page) or " · ".join(dict.fromkeys(errors))[:400] or f"HTTP {code}")
+
+
+# --- people, files, ready-made answers ---------------------------------------------
+
+def cmd_users(c, query="", **_):
+    if len(query.strip()) < 3:
+        return {"users": []}
+    code, body = c.ajax("users/local?" + urllib.parse.urlencode({"q": query.strip()[:100]}))
+    try:
+        found = json.loads(body)
+        return {"users": [{"id": str(u["id"]), "name": str(u["name"])[:150], "email": str(u["email"])[:200]} for u in found[:25]]}
+    except (ValueError, KeyError, TypeError):
+        raise Failure("page", f"HTTP {code}")
+
+
+def cmd_owner(c, id="", user="", **_):
+    csrf = token(ticket_page(c, id))
+    if not str(user).isdigit():
+        raise Failure("page", "bad user")
+    data = {"__CSRFToken__": csrf, "id": id, "a": "process", "do": "changeuser", "user_id": user}
+    _, tree = c.page(f"tickets.php?id={id}", data, changes=True)
+    if notice(tree):
+        raise Failure("refused", notice(tree))
+    return {}
+
+
+def cmd_addcc(c, id="", user="", **_):
+    tree = ticket_page(c, id)
+    link = next((a["href"] for a in tree.all("a") if re.fullmatch(r"#thread/\d+/add-collaborator/addcc", a["href"])), None)
+    if not link or not str(user).isdigit():
+        raise Failure("refused", "")
+    code, body = c.ajax(link.lstrip("#"), {"id": user}, token(tree), changes=True)
+    page = Tree(body).root
+    if code >= 400 or notice(page):
+        raise Failure("refused", notice(page) or f"HTTP {code}")
+    return {}
+
+
+def cmd_canned(c, id="", canned="", **_):
+    if not str(id).isdigit() or not str(canned).isdigit():
+        raise Failure("page", "bad id")
+    code, body = c.ajax(f"tickets/{id}/canned-resp/{canned}.json")
+    try:
+        reply = json.loads(body)
+        files = [{"id": str(int(f["id"])), "name": str(f["name"])[:200]} for f in reply.get("files") or []]
+        return {"text": to_text(Tree(str(reply["response"]).replace("\n", "<br>") if "<" not in str(reply["response"])
+                                     else str(reply["response"])).root)[:MAX_TEXT], "files": files}
+    except (ValueError, KeyError, TypeError):
+        raise Failure("page", f"HTTP {code}")
+
+
+def upload_slot(form):
+    """Where this form's attachments go, and the field that then names them."""
+    for script in form.all("script"):
+        source = fields_text(script)
+        url = re.search(r"url:\s*'ajax\.php/(form/upload/[\w/]+)'", source)
+        name = re.search(r"\bname:\s*'([^']+)'", source)
+        if url and name:
+            return url[1], name[1]
+    return None
+
+
+def attach(c, form, files, csrf):
+    """Uploads the files; returns what the form then has to carry."""
+    if not files:
+        return []
+    slot = upload_slot(form)
+    if not slot:
+        raise Failure("refused", "attachments")
+    out = []
+    for item in files[:20]:
+        if item.get("id"):  # comes with a ready-made answer, is on the server already
+            out.append((slot[1], f"{int(item['id'])},{item.get('name', '')}"))
+            continue
+        path = str(item.get("path", ""))
+        name = re.sub(r'[\x00-\x1f"/\\]', "_", os.path.basename(path))
+        try:
+            if os.path.getsize(path) > MAX_FILE:
+                raise Failure("file", name)
+            with open(path, "rb") as f:
+                content = f.read()
+        except OSError:
+            raise Failure("file", name)
+        mark = "----osticket" + os.urandom(16).hex()
+        kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        # osTicket decodes the name once more, as its own page encodes it.
+        head = (f'--{mark}\r\nContent-Disposition: form-data; name="upload[]"; filename="{urllib.parse.quote(name)}"\r\n'
+                f"Content-Type: {kind}\r\n\r\n").encode()
+        code, _, body = c.request("ajax.php/" + slot[0], head + content + f"\r\n--{mark}--\r\n".encode(), csrf,
+                                  content_type="multipart/form-data; boundary=" + mark)
+        try:
+            out.append((slot[1], f"{int(json.loads(body)['id'])},{name}"))
+        except (ValueError, KeyError, TypeError):
+            raise Failure("file", f"{name}: {Tree(body).root.text()[:200] or code}")
+    return out
+
+
+def cmd_paste(c, **_):
+    """The picture in the clipboard, as a file to attach."""
+    try:
+        kinds = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=5, text=True).stdout.split()
+        if "image/png" not in kinds:
+            raise Failure("clipboard")
+        raw = subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        raise Failure("clipboard")
+    if not raw.startswith(b"\x89PNG") or len(raw) > MAX_FILE:
+        raise Failure("clipboard")
+    folder = os.path.join(os.path.dirname(c.file), "osticket-bar-images")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, time.strftime("schermata-%Y%m%d-%H%M%S.png"))
+    with open(path, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+        f.write(raw)
+    return {"path": path}
+
+
+def cmd_print(c, id="", **_):
+    tree = ticket_page(c, id)
+    if not tree.one("a", id="ticket-print"):
+        raise Failure("refused", "")
+    req = urllib.request.Request(f"{c.base}tickets.php?id={id}&a=print&notes=0&events=0", headers={"User-Agent": "osticket-bar/1.0"})
+    try:
+        with c.open(req, timeout=60) as r:
+            raw = r.read(MAX_FILE)
+    except (OSError, ValueError) as e:
+        raise Failure("network", getattr(e, "reason", e))
+    if not raw.startswith(b"%PDF"):
+        raise Failure("page", "no PDF")
+    return {"path": save(f"ticket-{id}.pdf", raw)}
+
+
+# --- a new ticket -------------------------------------------------------------------
+
+def new_page(c, topic=""):
+    _, tree = c.page("tickets.php?a=open")
+    form = next((f for f in tree.all("form") if f.one("input", name="do", value="create")), None)
+    if not form:
+        raise Failure("refused", notice(tree))
+    extra = Node("form")
+    if topic:
+        if not str(topic).isdigit():
+            raise Failure("page", "bad topic")
+        code, body = c.ajax(f"form/help-topic/{topic}", csrf=token(tree))
+        try:
+            extra = Tree(str(json.loads(body)["html"] or "")).root
+        except (ValueError, KeyError, TypeError):
+            raise Failure("page", f"HTTP {code}")
+    return tree, form, extra
+
+
+# Chosen elsewhere in the panel, or of no use in it.
+NOT_ASKED = {"name", "ccs[]", "cannedResp", "append", "signature", "response", "note", "email"}
+
+
+def cmd_new(c, topic="", **_):
+    _, form, extra = new_page(c, topic)
+    shown = [f for f in describe(form) if f["name"].split("=")[0] not in NOT_ASKED]
+    for f in shown:
+        if f["name"] == "topicId":
+            f["value"] = str(topic)
+    return {"fields": shown, "extra": describe(extra), "canAttach": bool(upload_slot(extra))}
+
+
+def cmd_create(c, topic="", email="", name="", values=None, files=None, **_):
+    values = values or {}
+    tree, form, extra = new_page(c, topic)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+        raise Failure("refused", "email")
+    known = {f["name"] for f in describe(form)}
+    data = [(k, v) for k, v in fill(form, {k: v for k, v in values.items() if k in known}) if k not in ("name", "email", "topicId")]
+    data += fill(extra, {k: v for k, v in values.items() if k not in known})
+    data += [("email", email), ("name", name or email), ("topicId", str(topic))]
+    data += attach(c, extra, files or [], token(form))
+    target = send(c, "tickets.php?a=open", data)
+    found = re.search(r"[?&]id=(\d+)", target or "")
+    return {"id": found[1] if found else ""}
+
+
+def to_html(text):
+    # osTicket decodes the text again before it filters tags, and would drop <this>
+    # without a word. A space after the bracket makes it plain text to any version.
+    text = re.sub(r"<(?=[a-zA-Z/!?])", "< ", text.strip())
+    return html.escape(text, quote=False).replace("\n", "<br>")
+
+
+def post(c, tid, form_id, area_id, text, status, status_field, files):
+    if not text.strip():
+        raise Failure("page", "empty text")
+    tree = ticket_page(c, tid)
+    form = tree.one("form", id=form_id)
+    area = form and form.one("textarea", id=area_id)
+    if not area:
+        raise Failure("refused", notice(tree))
+    csrf = token(form)
+    attached = attach(c, form, files or [], csrf)
+    # osTicket's own guard against two agents answering at once.
+    code, body = c.ajax(f"lock/ticket/{tid}", {}, csrf)
+    values = {}
+    if code != 418:  # 418: locks are turned off
+        try:
+            lock = json.loads(body)
+        except ValueError:
+            lock = {}
+        if not lock or not lock.get("id"):
+            raise Failure("locked", Tree(str((lock or {}).get("msg", ""))).root.text())
+        values["lockCode"] = lock.get("code", "")
+    rich = "richtext" in area.classes
+    values[area["name"]] = "<p>" + to_html(text) + "</p>" if rich else text.strip()
+    data = replace(fields(form), **values) + attached
+    if status:
+        choices = form.one("select", name=status_field)
+        if not choices or str(status) not in [o["value"] for o in choices.all("option")]:
+            raise Failure("refused", "status")
+        data = replace(data, **{status_field: str(status)})
+    send(c, f"tickets.php?id={tid}", data)
+    return {}
+
+
+class Stay(Redirects):
+    """Does not follow the redirect, but remembers where it went."""
+    target = None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.target = newurl
+        return None
+
+
+def send(c, path, data):
+    """osTicket redirects after a success and shows the page again after an error."""
+    stay, follow = Stay(), c.open
+    c.open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(c.jar), stay).open
+    try:
+        status, _, body = c.request(path, data, changes=True)
+    finally:
+        c.open = follow
+    if stay.target:
+        if "login.php" in stay.target:
+            raise Failure("login")
+        return stay.target
+    tree = Tree(body).root
+    errors = [notice(tree)] + [n.text().strip("* ") for n in tree.all(cls="error") if not hidden(n)]
+    raise Failure("refused", " · ".join(dict.fromkeys(e for e in errors if e))[:500] or f"HTTP {status}")
+
+
+def cmd_reply(c, id="", text="", status="", files=None, **_):
+    return post(c, id, "reply", "response", text, status, "reply_status_id", files)
+
+
+def cmd_note(c, id="", text="", status="", files=None, **_):
+    return post(c, id, "note", "internal_note", text, status, "note_status_id", files)
+
+
+def cmd_status(c, id="", status="", text="", **_):
+    tree = ticket_page(c, id)
+    # Only what the ticket's own menu offers, which never includes deleting.
+    if str(status) not in [s["id"] for s in statuses(tree, id)]:
+        raise Failure("refused", "status")
+    code, body = c.ajax(f"tickets/{id}/status", {"status_id": status, "comments": to_html(text)}, token(tree), changes=True)
+    if code == 201:
+        return {}
+    reply = Tree(body).root
+    raise Failure("refused", notice(reply) or reply.text()[:200] or f"HTTP {code}")
+
+
+def cmd_claim(c, id="", **_):
+    tree = ticket_page(c, id)
+    if not tree.one("a", href=f"#tickets/{id}/claim"):
+        raise Failure("refused", "claim")
+    csrf = token(tree)
+    code, body = c.ajax(f"tickets/{id}/claim")
+    form = Tree(body).root.one("form")
+    if code != 200 or not form:
+        raise Failure("refused", Tree(body).root.text()[:200])
+    data = [(k, v) for k, v in fields(form) if k != "__CSRFToken__"] + [("__CSRFToken__", csrf)]
+    code, body = c.ajax(f"tickets/{id}/claim", data, csrf, changes=True)
+    if code == 201:
+        return {}
+    reply = Tree(body).root
+    raise Failure("refused", notice(reply) or reply.text()[:200] or f"HTTP {code}")
+
+
+def cmd_logout(c, **_):
+    try:
+        _, tree = c.page("tickets.php")
+        link = next((a["href"] for a in tree.all("a") if "logout.php?auth=" in a["href"]), None)
+        if link:
+            c.request(link)
+    except Failure:
+        pass
+    c.forget()
+    c.status(loggedIn=False, counts={}, time=0)
+    return {}
+
+
+def main():
+    client = None
+    try:
+        order = json.loads(sys.stdin.readline() or "{}")
+        name = str(order.pop("cmd", ""))
+        command = globals().get("cmd_" + name)
+        if not command and name != "setup":
+            raise Failure("page", "unknown command")
+        # One at a time: two runs saving the session cookie could undo a login.
+        folder = os.environ.get("XDG_RUNTIME_DIR") or "/nonexistent"
+        try:
+            lock = open(os.path.join(folder, "osticket-bar.lock"), "a")
+        except OSError as e:
+            raise Failure("config", e)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if name == "setup":
+            reply = {"ok": True, **setup(**order)}
+        else:
+            client = Client()
+            reply = {"ok": True, **command(client, **order)}
+    except Failure as e:
+        reply = {"ok": False, "error": e.kind, "detail": e.detail}
+        if client and e.kind in ("login", "code"):
+            client.status(loggedIn=False)
+            reply.update(user=client.user, server=client.base.removesuffix("/scp/"))
+    except Exception as e:  # a page this was not written for
+        reply = {"ok": False, "error": "page", "detail": f"{type(e).__name__}: {e}"[:300]}
+    print(json.dumps(reply))
+
+
+main()
