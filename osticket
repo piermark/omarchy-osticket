@@ -9,7 +9,7 @@ runtime directory (memory, readable by its user alone).
 
 Each cmd_ function below is a command.
 """
-import datetime, fcntl, hashlib, html, mimetypes, select, subprocess, http.cookiejar, json, os, re, shutil, sys, tempfile, time
+import datetime, fcntl, hashlib, html, mimetypes, select, subprocess, threading, http.cookiejar, json, os, re, shutil, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 from html.parser import HTMLParser
 
@@ -41,6 +41,33 @@ def read_deadline(r, limit, deadline):
     if time.monotonic() > deadline:
         raise TimeoutError("the server took too long to answer")
     return b"".join(chunks)
+
+
+def open_until(opener, req, deadline, timeout):
+    """opener.open(req), giving up once the monotonic deadline has passed, also while
+    connecting, waiting for the response headers or following redirects. The wait runs
+    in a thread; the socket timeout is cut to the time left as well."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the server took too long to answer")
+    box = {}
+
+    def run():
+        try:
+            box["r"] = opener.open(req, timeout=min(timeout, left))
+        except BaseException as e:  # handed to the caller below
+            box["e"] = e
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(left)
+    if worker.is_alive() or time.monotonic() > deadline:
+        if "r" in box:
+            box["r"].close()
+        raise TimeoutError("the server took too long to answer")
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
 
 
 class Failure(Exception):
@@ -188,7 +215,7 @@ def setup(url="", **_):
     try:
         req = urllib.request.Request(url + "/scp/login.php", headers={"User-Agent": "osticket-bar/1.0"})
         deadline = time.monotonic() + DEADLINE
-        with urllib.request.build_opener(Redirects()).open(req, timeout=TIMEOUT) as r:
+        with open_until(urllib.request.build_opener(Redirects()), req, deadline, TIMEOUT) as r:
             page = Tree(read_deadline(r, MAX_BYTES, deadline).decode("utf-8", "replace")).root
     except (OSError, ValueError) as e:
         raise Failure("network", getattr(e, "reason", e))
@@ -302,7 +329,7 @@ class Client:
             req.add_header("X-Requested-With", "XMLHttpRequest")
         deadline = time.monotonic() + DEADLINE
         try:
-            with self.open(req, timeout=TIMEOUT) as r:
+            with open_until(self, req, deadline, TIMEOUT) as r:
                 status, url, raw = r.status, r.url, read_deadline(r, MAX_BYTES + 1, deadline)
         except urllib.error.HTTPError as e:
             status, url, raw = e.code, e.url, read_deadline(e, 1 << 20, deadline)
@@ -553,7 +580,7 @@ def cmd_file(c, url="", name="", image=False, look=False, **_):
     req = urllib.request.Request(full, headers={"User-Agent": "osticket-bar/1.0"})
     try:
         deadline = time.monotonic() + FILE_DEADLINE
-        with c.open(req, timeout=TIMEOUT) as r:
+        with open_until(c, req, deadline, TIMEOUT) as r:
             final, raw = r.url, read_deadline(r, MAX_FILE + 1, deadline)
     except (OSError, ValueError) as e:
         raise Failure("network", getattr(e, "reason", e))
@@ -968,7 +995,7 @@ def cmd_print(c, id="", **_):
     req = urllib.request.Request(f"{c.base}tickets.php?id={id}&a=print&notes=0&events=0", headers={"User-Agent": "osticket-bar/1.0"})
     try:
         deadline = time.monotonic() + FILE_DEADLINE
-        with c.open(req, timeout=60) as r:
+        with open_until(c, req, deadline, 60) as r:
             raw = read_deadline(r, MAX_FILE, deadline)
     except (OSError, ValueError) as e:
         raise Failure("network", getattr(e, "reason", e))
